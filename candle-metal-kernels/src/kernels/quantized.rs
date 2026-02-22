@@ -5,7 +5,7 @@ use crate::{
 };
 use objc2_metal::MTLSize;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GgmlDType {
     Q4_0,
     Q4_1,

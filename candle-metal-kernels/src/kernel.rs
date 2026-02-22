@@ -60,11 +60,14 @@ impl From<String> for KernelName {
 
 type Libraries = HashMap<Source, Library>;
 type Pipelines = HashMap<(Source, KernelName, Option<ConstantValues>), ComputePipeline>;
+// Tracks kernel names that failed pipeline creation (e.g. unsupported on the current GPU).
+type FailedPipelines = std::collections::HashSet<(Source, KernelName)>;
 
 #[derive(Debug)]
 pub struct Kernels {
     libraries: RwLock<Libraries>,
     pipelines: RwLock<Pipelines>,
+    failed_pipelines: RwLock<FailedPipelines>,
 }
 
 impl Default for Kernels {
@@ -77,9 +80,11 @@ impl Kernels {
     pub fn new() -> Self {
         let libraries = RwLock::new(Libraries::new());
         let pipelines = RwLock::new(Pipelines::new());
+        let failed_pipelines = RwLock::new(FailedPipelines::new());
         Self {
             libraries,
             pipelines,
+            failed_pipelines,
         }
     }
 
@@ -155,7 +160,20 @@ impl Kernels {
         name: impl Into<KernelName>,
         constants: Option<ConstantValues>,
     ) -> Result<ComputePipeline, MetalKernelError> {
-        let key = (source, name.into(), constants);
+        let name: KernelName = name.into();
+
+        // Fast-path: return a cached failure for kernels that are known to be unsupported.
+        {
+            let failed = self.failed_pipelines.read()?;
+            if failed.contains(&(source, name.clone())) {
+                return Err(MetalKernelError::FailedToCreatePipeline(format!(
+                    "kernel '{}' is not supported on this GPU (cached)",
+                    name.as_ref()
+                )));
+            }
+        }
+
+        let key = (source, name, constants);
         if let Some(pipeline) = self.pipelines.read()?.get(&key) {
             return Ok(pipeline.clone());
         }
@@ -169,7 +187,13 @@ impl Kernels {
             let func = self.load_function(device, source, name.as_ref(), constants.as_ref())?;
             let pipeline = device
                 .new_compute_pipeline_state_with_function(&func)
-                .map_err(|e| MetalKernelError::FailedToCreatePipeline(e.to_string()))?;
+                .map_err(|e| {
+                    // Cache the failure so we don't retry this kernel.
+                    if let Ok(mut failed) = self.failed_pipelines.write() {
+                        failed.insert((source, name.clone()));
+                    }
+                    MetalKernelError::FailedToCreatePipeline(e.to_string())
+                })?;
             pipelines.insert((source, name, constants), pipeline.clone());
 
             Ok(pipeline)
