@@ -12,6 +12,7 @@ const MAX_ROOT_CONSTANTS: u32 = 32;
 const MAX_SRVS: u32 = 4;
 const MAX_UAVS: u32 = 8;
 const DESCRIPTOR_COUNT: u32 = MAX_SRVS + MAX_UAVS;
+const MAX_BATCH_DISPATCHES: u32 = 512;
 
 /// A GPU buffer in default (device-local) heap.
 #[derive(Clone)]
@@ -84,7 +85,8 @@ pub struct Gpu {
     srv_uav_increment: u32,
     // The shared root signature used by all compute pipelines
     root_signature: ID3D12RootSignature,
-    // Batch mode flag: prevents uploads mid-computation
+    // Batch dispatch state: descriptor offset within the heap
+    batch_offset: std::cell::Cell<u32>,
     batch_active: std::cell::Cell<bool>,
 }
 
@@ -173,7 +175,7 @@ impl Gpu {
             // Create shader-visible descriptor heap (large enough for batched dispatches)
             let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: DESCRIPTOR_COUNT,
+                NumDescriptors: DESCRIPTOR_COUNT * MAX_BATCH_DISPATCHES,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             };
@@ -216,19 +218,23 @@ impl Gpu {
                         },
                     },
                 };
-                for srv_idx in 0..MAX_SRVS {
-                    let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
-                        ptr: cpu_start.ptr
-                            + (srv_idx as usize * srv_uav_increment as usize),
-                    };
-                    device.CreateShaderResourceView(None, Some(&null_srv_desc), handle);
-                }
-                for uav_idx in 0..MAX_UAVS {
-                    let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
-                        ptr: cpu_start.ptr
-                            + ((MAX_SRVS + uav_idx) as usize * srv_uav_increment as usize),
-                    };
-                    device.CreateUnorderedAccessView(None, None, Some(&null_uav_desc), handle);
+                for dispatch_idx in 0..MAX_BATCH_DISPATCHES {
+                    let desc_base = dispatch_idx * DESCRIPTOR_COUNT;
+                    for srv_idx in 0..MAX_SRVS {
+                        let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+                            ptr: cpu_start.ptr
+                                + ((desc_base + srv_idx) as usize * srv_uav_increment as usize),
+                        };
+                        device.CreateShaderResourceView(None, Some(&null_srv_desc), handle);
+                    }
+                    for uav_idx in 0..MAX_UAVS {
+                        let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+                            ptr: cpu_start.ptr
+                                + ((desc_base + MAX_SRVS + uav_idx) as usize
+                                    * srv_uav_increment as usize),
+                        };
+                        device.CreateUnorderedAccessView(None, None, Some(&null_uav_desc), handle);
+                    }
                 }
             }
 
@@ -243,6 +249,7 @@ impl Gpu {
                 srv_uav_heap,
                 srv_uav_increment,
                 root_signature,
+                batch_offset: std::cell::Cell::new(0),
                 batch_active: std::cell::Cell::new(false),
             })
         }
@@ -336,6 +343,7 @@ impl Gpu {
 
     /// Copy buffer contents on the GPU. Executes immediately.
     pub fn record_copy(&self, src: &GpuBuffer, dst: &GpuBuffer, size_bytes: u64) -> Result<(), D3D12KernelError> {
+        assert!(!self.batch_active.get(), "record_copy called during active batch!");
         let size = std::cmp::min(size_bytes, std::cmp::min(src.size_bytes, dst.size_bytes));
         self.begin_command_list()?;
         unsafe {
@@ -624,19 +632,40 @@ impl Gpu {
         Ok(())
     }
 
-    /// Begin a batch of dispatches. Weights must be pre-uploaded before this call.
-    /// Each record_dispatch executes immediately without redundant setup.
+    /// Begin a batch of dispatches. Weights and staging copies must be uploaded first.
     pub fn begin_batch(&self) -> Result<(), D3D12KernelError> {
+        assert!(!self.batch_active.get(), "nested D3D12 batch");
+        self.batch_offset.set(0);
+        self.begin_command_list()?;
+        unsafe {
+            self.list
+                .SetDescriptorHeaps(&[Some(self.srv_uav_heap.clone())]);
+            self.list.SetComputeRootSignature(&self.root_signature);
+        }
         self.batch_active.set(true);
         Ok(())
     }
 
-    /// No-op: each dispatch is a full submit+wait cycle, guaranteeing UAV coherence.
+    /// Make preceding UAV writes visible to subsequent dispatches in a batch.
     pub fn record_uav_barrier(&self) {
+        if !self.batch_active.get() {
+            return;
+        }
+        unsafe {
+            let barrier = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(None),
+                    }),
+                },
+            };
+            self.list.ResourceBarrier(&[barrier]);
+        }
     }
 
-    /// Dispatch a compute shader. In batch mode or not, executes immediately.
-    /// Batch mode exists to guard against uploads mid-computation.
+    /// Record a dispatch into the active batch, or submit it immediately otherwise.
     pub fn record_dispatch(
         &self,
         pso: &ID3D12PipelineState,
@@ -644,12 +673,60 @@ impl Gpu {
         uavs: &[BufferBinding],
         groups: [u32; 3],
     ) -> Result<(), D3D12KernelError> {
-        self.dispatch_uav_only(pso, root_constants, uavs, groups)
+        if !self.batch_active.get() {
+            return self.dispatch_uav_only(pso, root_constants, uavs, groups);
+        }
+
+        assert!(root_constants.len() <= MAX_ROOT_CONSTANTS as usize);
+        assert!(uavs.len() <= MAX_UAVS as usize);
+
+        let offset = self.batch_offset.get();
+        assert!(offset < MAX_BATCH_DISPATCHES, "batch dispatch limit exceeded");
+
+        unsafe {
+            self.list.SetPipelineState(pso);
+
+            let desc_base = offset * DESCRIPTOR_COUNT;
+            let cpu_start = self.srv_uav_heap.GetCPUDescriptorHandleForHeapStart();
+            let gpu_start = self.srv_uav_heap.GetGPUDescriptorHandleForHeapStart();
+            let cpu_base = D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: cpu_start.ptr + (desc_base * self.srv_uav_increment) as usize,
+            };
+            let gpu_base = D3D12_GPU_DESCRIPTOR_HANDLE {
+                ptr: gpu_start.ptr
+                    + (desc_base as u64) * (self.srv_uav_increment as u64),
+            };
+
+            for (i, uav) in uavs.iter().enumerate() {
+                let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: cpu_base.ptr
+                        + ((MAX_SRVS + i as u32) * self.srv_uav_increment) as usize,
+                };
+                self.create_uav(&uav.buffer.resource, uav, handle);
+            }
+
+            for (i, &val) in root_constants.iter().enumerate() {
+                self.list.SetComputeRoot32BitConstant(0, val, i as u32);
+            }
+
+            self.list.SetComputeRootDescriptorTable(1, gpu_base);
+            let uav_gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
+                ptr: gpu_base.ptr
+                    + (MAX_SRVS as u64) * (self.srv_uav_increment as u64),
+            };
+            self.list.SetComputeRootDescriptorTable(2, uav_gpu);
+            self.list.Dispatch(groups[0], groups[1], groups[2]);
+        }
+
+        self.batch_offset.set(offset + 1);
+        Ok(())
     }
 
-    /// End the batch. Since dispatches execute immediately, this just clears the flag.
+    /// Submit all recorded dispatches and wait for completion.
     pub fn end_batch(&self) -> Result<(), D3D12KernelError> {
-        self.batch_active.set(false);
+        assert!(self.batch_active.replace(false), "end_batch without begin_batch");
+        self.execute_and_wait()?;
+        self.batch_offset.set(0);
         Ok(())
     }
 
