@@ -1,9 +1,9 @@
-use crate::metal::{Buffer, ComputePipeline, Fence};
+use crate::metal::{Buffer, ComputePipeline, Fence, MetalResource};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::{NSRange, NSString};
 use objc2_metal::{
     MTLBarrierScope, MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandEncoder,
-    MTLComputeCommandEncoder, MTLSize,
+    MTLComputeCommandEncoder, MTLResourceUsage, MTLSize,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -163,7 +163,7 @@ impl ComputeCommandEncoder {
         self.raw.setComputePipelineState(pipeline.as_ref());
     }
 
-    /// Insert a memory barrier at buffers scope.
+    /// Make buffer writes from preceding dispatches visible to subsequent dispatches.
     pub fn insert_memory_barrier(&self) {
         self.raw.memoryBarrierWithScope(MTLBarrierScope::Buffers);
     }
@@ -176,6 +176,14 @@ impl ComputeCommandEncoder {
     /// Update a fence after commands complete.
     pub fn update_fence(&self, fence: &Fence) {
         self.raw.updateFence(fence.raw());
+    }
+
+    pub fn use_resource<'a>(
+        &self,
+        resource: impl Into<&'a MetalResource>,
+        resource_usage: MTLResourceUsage,
+    ) {
+        self.raw.useResource_usage(resource.into(), resource_usage)
     }
 
     pub fn end_encoding(&self) {
